@@ -1,0 +1,117 @@
+{
+  "profile": {
+    "title": "LinkedIn Job Radar",
+    "prefer_cis_authors": true,
+    "include_russian_search": true,
+    "include_english_search": true,
+    "auto_generate_queries": true,
+    "onboarded": false
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 18765
+  },
+  "agy": {
+    "binary_path": "auto",
+    "triage_model": "gemini-4-hydrogen-low",
+    "pitch_model": "gemini-4-carbon-low",
+    "disable_overage_credits": true,
+    "timeout_seconds": 105,
+    "triage_batch_size": 8,
+    "pitch_batch_size": 4
+  },
+  "scoring": {
+    "min_fit_score": 50,
+    "min_fit_score_ru": 55,
+    "min_fit_score_en": 68,
+    "notify_priority_threshold": 78.0,
+    "max_age_hours": 840.0,
+    "max_age_hours_ru": 840.0,
+    "max_age_hours_en": 168.0,
+    "freshness_half_life_hours": 60.0,
+    "tier_1_bonus": 8.0,
+    "tier_2_bonus": 0.0,
+    "cis_author_bonus": 5.0,
+    "tier_1_titles": [
+      "AI Product Manager",
+      "Senior Product Manager",
+      "Head of Product"
+    ],
+    "tier_2_titles": [
+      "Product Lead",
+      "Group Product Manager"
+    ],
+    "excluded_keywords": [
+      "Intern",
+      "Internship",
+      "Стажер",
+      "Junior"
+    ],
+    "learned_negative_roles": []
+  },
+  "schedule": {
+    "active_start_hour": 9,
+    "active_end_hour": 23,
+    "min_interval_minutes": 130,
+    "max_interval_minutes": 180,
+    "rate_limit_cooldown_hours": 6.0
+  },
+  "sweep": {
+    "feed_network": {
+      "target_unseen": 75,
+      "target_signals": 20,
+      "max_seen_streak": 20,
+      "hard_cap_clean": 130
+    },
+    "feed_top": {
+      "target_unseen": 55,
+      "target_signals": 15,
+      "hard_cap_clean": 95
+    },
+    "search_defaults": {
+      "target_unseen": 35,
+      "max_seen_streak": 16,
+      "hard_cap_clean": 55
+    },
+    "en_search_defaults": {
+      "target_unseen": 12,
+      "max_seen_streak": 10,
+      "hard_cap_clean": 18
+    },
+    "search_queries": [
+      {
+        "id": "net_first_following_roles",
+        "tier": "tier_1",
+        "default_period": "past-month",
+        "sort_by": "date_posted",
+        "posted_by": [
+          "first",
+          "following"
+        ],
+        "query": "(\"AI Product Manager\" OR \"Senior Product Manager\" OR \"Head of Product\")"
+      },
+      {
+        "id": "ru_ischem_vac_tier_1_1",
+        "tier": "tier_1",
+        "default_period": "none",
+        "sort_by": "date_posted",
+        "query": "(\"ищем\" OR \"вакансия\" OR \"ищет\") AND (\"AI Product Manager\" OR \"Senior Product Manager\" OR \"Head of Product\")"
+      },
+      {
+        "id": "ru_tg_tier_1_1",
+        "tier": "tier_1",
+        "default_period": "none",
+        "sort_by": "date_posted",
+        "query": "(\"AI Product Manager\" OR \"Senior Product Manager\" OR \"Head of Product\") AND (\"тг\" OR \"tg\" OR \"личные\")"
+      },
+      {
+        "id": "en_latest_tier_1_1",
+        "tier": "tier_1",
+        "default_period": "past-week",
+        "sort_by": "date_posted",
+        "query": "(\"AI Product Manager\" OR \"Senior Product Manager\" OR \"Head of Product\") AND \"hiring\""
+      }
+    ],
+    "watch_sources": []
+  }
+}

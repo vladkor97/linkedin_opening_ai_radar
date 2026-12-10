@@ -1,0 +1,10 @@
+[project]
+name = "linkedin-radar"
+version = "1.0.0"
+description = "Автономный фоновый радар вакансий из ленты и поиска LinkedIn через Antigravity CLI"
+requires-python = ">=3.9"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"

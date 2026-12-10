@@ -1,0 +1,18 @@
+# Личные данные: конфиг с профилем, резюме, бэкапы, база вакансий и секретный токен (никогда не попадают в репозиторий)
+config.json
+config.backup*.json
+profile/*
+!profile/*.example.md
+extension/config.generated.js
+data/
+dist/
+*.pdf
+*.docx
+
+# Артефакты Python, тестов и окружения
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.DS_Store

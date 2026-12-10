@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <title>LinkedIn Job Radar</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="box">
+    <div class="hdr">
+      <strong>LinkedIn Job Radar</strong>
+      <span id="daemon-pill" class="pill">Проверка…</span>
+    </div>
+
+    <div id="metrics" class="metrics"></div>
+
+    <div class="actions">
+      <button id="open-dashboard-btn" type="button" class="btn primary">Открыть HTML-дашборд</button>
+      <button id="run-now-btn" type="button" class="btn">Запустить фоновый обход</button>
+    </div>
+
+    <p id="hint" class="hint"></p>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
