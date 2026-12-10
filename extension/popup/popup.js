@@ -4,6 +4,7 @@
   const metricsEl = document.getElementById('metrics');
   const openBtn = document.getElementById('open-dashboard-btn');
   const runBtn = document.getElementById('run-now-btn');
+  const calBtn = document.getElementById('run-cal-btn');
   const hintEl = document.getElementById('hint');
 
   let dashboardUrl = 'http://127.0.0.1:18765';
@@ -46,6 +47,7 @@
     addMetricRow('Следующий автообход', formatTime(status.nextScheduledAt));
 
     runBtn.disabled = Boolean(status.isRunning);
+    if (calBtn) calBtn.disabled = Boolean(status.isRunning);
     if (status.lastSweepReason === 'auth_wall') {
       hintEl.textContent = 'Требуется активная сессия LinkedIn в этом профиле Chrome.';
     } else {
@@ -59,9 +61,20 @@
 
   runBtn.addEventListener('click', async () => {
     runBtn.disabled = true;
+    if (calBtn) calBtn.disabled = true;
     const res = await chrome.runtime.sendMessage({ type: 'TRIGGER_MANUAL_SWEEP' });
     hintEl.textContent = res?.started
       ? `Запущен фоновый обход (${res.steps} шагов)…`
+      : `Не запущено: ${res?.reason || 'неизвестно'}`;
+    await refreshStatus();
+  });
+
+  calBtn?.addEventListener('click', async () => {
+    runBtn.disabled = true;
+    calBtn.disabled = true;
+    const res = await chrome.runtime.sendMessage({ type: 'TRIGGER_CALIBRATION_SWEEP' });
+    hintEl.textContent = res?.started
+      ? `Запущен глубокий калибровочный прогон (${res.steps} запросов)…`
       : `Не запущено: ${res?.reason || 'неизвестно'}`;
     await refreshStatus();
   });

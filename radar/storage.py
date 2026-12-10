@@ -37,6 +37,15 @@ def build_author_role_key(author_name: str | None, role_title: str | None) -> st
         return ""
     return f"{author}|{role}"
 
+
+def normalize_query_id(source_id: str | None) -> str:
+    """Приводит идентификатор шага обхода (например 'ru_ischem_1_regular') к базовому ID запроса."""
+    raw = str(source_id or "").strip()
+    for suffix in ("_regular", "_deep", "_watch"):
+        if raw.endswith(suffix) and len(raw) > len(suffix):
+            return raw[: -len(suffix)]
+    return raw
+
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -46,6 +55,7 @@ CREATE TABLE IF NOT EXISTS posts (
     latest_urn TEXT NOT NULL,
     text_hash TEXT NOT NULL,
     source TEXT NOT NULL,
+    source_id TEXT NOT NULL DEFAULT '',
     author_name TEXT,
     author_headline TEXT,
     author_url TEXT,
@@ -86,6 +96,7 @@ CREATE TABLE IF NOT EXISTS matches (
     connect_note_200 TEXT NOT NULL,
     full_dm TEXT NOT NULL,
     lead_status TEXT NOT NULL DEFAULT 'new',
+    user_feedback TEXT NOT NULL DEFAULT '',
     notified INTEGER NOT NULL DEFAULT 0,
     analyzed_at REAL NOT NULL,
     updated_at REAL NOT NULL
@@ -96,6 +107,16 @@ CREATE INDEX IF NOT EXISTS idx_matches_priority ON matches(lead_status, priority
 CREATE TABLE IF NOT EXISTS meta_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS query_runs (
+    query_id TEXT PRIMARY KEY,
+    runs_count INTEGER NOT NULL DEFAULT 0,
+    cards_scanned INTEGER NOT NULL DEFAULT 0,
+    unseen_found INTEGER NOT NULL DEFAULT 0,
+    signals_found INTEGER NOT NULL DEFAULT 0,
+    last_stop_reason TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL
 );
 """
 
@@ -124,12 +145,18 @@ class RadarStorage:
             existing_cols = {
                 row["name"] for row in conn.execute("PRAGMA table_info(matches)").fetchall()
             }
+            post_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(posts)").fetchall()
+            }
+            if "source_id" not in post_cols:
+                conn.execute("ALTER TABLE posts ADD COLUMN source_id TEXT NOT NULL DEFAULT ''")
             migrations = [
                 ("geo_region", "ALTER TABLE matches ADD COLUMN geo_region TEXT NOT NULL DEFAULT 'unknown'"),
                 ("location_label", "ALTER TABLE matches ADD COLUMN location_label TEXT NOT NULL DEFAULT 'Локация не указана'"),
                 ("is_cis_author", "ALTER TABLE matches ADD COLUMN is_cis_author INTEGER NOT NULL DEFAULT 0"),
                 ("role_focus", "ALTER TABLE matches ADD COLUMN role_focus TEXT NOT NULL DEFAULT 'product_strategy'"),
                 ("caveat_note", "ALTER TABLE matches ADD COLUMN caveat_note TEXT NOT NULL DEFAULT ''"),
+                ("user_feedback", "ALTER TABLE matches ADD COLUMN user_feedback TEXT NOT NULL DEFAULT ''"),
             ]
             migrated = False
             for col_name, ddl in migrations:
@@ -434,6 +461,7 @@ class RadarStorage:
 
         with self._lock, self._connect() as conn:
             streak = self._source_streaks.get(source_key, 0)
+            norm_query_id = normalize_query_id(source_key if source_key != "default" else "")
 
             for raw in items:
                 urn = str(raw.get("urn") or "").strip()
@@ -468,6 +496,11 @@ class RadarStorage:
                         "INSERT OR IGNORE INTO seen_urns(urn, first_seen_at) VALUES(?, ?)",
                         (urn, now),
                     )
+                    if norm_query_id:
+                        conn.execute(
+                            "UPDATE posts SET source_id = ? WHERE (original_urn = ? OR text_hash = ?) AND source_id = ''",
+                            (norm_query_id, original_urn, text_hash),
+                        )
                     continue
 
                 streak = 0
@@ -507,16 +540,17 @@ class RadarStorage:
                 conn.execute(
                     """
                     INSERT INTO posts (
-                        original_urn, latest_urn, text_hash, source,
+                        original_urn, latest_urn, text_hash, source, source_id,
                         author_name, author_headline, author_url, post_url,
                         text, language, has_hiring_signal, created_at, ingested_at, analysis_status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         original_urn,
                         urn,
                         text_hash,
                         str(raw.get("source") or "feed_top"),
+                        normalize_query_id(str(raw.get("source_id") or "")) or norm_query_id,
                         clean_author,
                         clean_headline,
                         clean_author_url,
@@ -681,6 +715,7 @@ class RadarStorage:
                 p.author_url,
                 p.post_url,
                 p.source,
+                p.source_id,
                 p.text AS post_text,
                 p.created_at
             FROM matches m
@@ -718,6 +753,18 @@ class RadarStorage:
             ).fetchone()
             last_sweep_at = float(last_sweep_row["value"]) if last_sweep_row else None
 
+            cal_armed_row = conn.execute(
+                "SELECT value FROM meta_state WHERE key = 'calibration_sweep_armed'"
+            ).fetchone()
+            calibration_armed = bool(cal_armed_row and cal_armed_row["value"] == "1")
+
+            feedback_fit = conn.execute(
+                "SELECT COUNT(*) AS c FROM matches WHERE user_feedback = 'fit' OR lead_status = 'contacted'"
+            ).fetchone()["c"]
+            feedback_not_fit = conn.execute(
+                "SELECT COUNT(*) AS c FROM matches WHERE user_feedback = 'not_fit'"
+            ).fetchone()["c"]
+
         in_cooldown, cooldown_remaining = self.is_in_cooldown()
         return {
             "total_posts_seen": total_posts,
@@ -726,7 +773,180 @@ class RadarStorage:
             "leads_cis_new": cis_new,
             "leads_contacted": counts_by_status["contacted"],
             "leads_hidden": counts_by_status["hidden"],
+            "feedback_fit": feedback_fit,
+            "feedback_not_fit": feedback_not_fit,
+            "calibration_armed": calibration_armed,
             "last_sweep_at": last_sweep_at,
             "in_cooldown": in_cooldown,
             "cooldown_remaining_sec": round(cooldown_remaining),
         }
+
+    def set_calibration_sweep_armed(self, armed: bool) -> None:
+        """Включает или выключает флаг глубокого калибровочного обхода для следующего запуска расширения."""
+        val = "1" if armed else "0"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO meta_state(key, value) VALUES('calibration_sweep_armed', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (val,),
+            )
+
+    def consume_calibration_sweep_armed(self) -> bool:
+        """Атомарно читает и сбрасывает флаг калибровочного обхода при выдаче плана расширению."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM meta_state WHERE key = 'calibration_sweep_armed'"
+            ).fetchone()
+            armed = bool(row and row["value"] == "1")
+            if armed:
+                conn.execute("UPDATE meta_state SET value = '0' WHERE key = 'calibration_sweep_armed'")
+            return armed
+
+    def record_step_telemetry(self, step_result: dict[str, Any], now_sec: float | None = None) -> None:
+        """Накапливает статистику скролла по каждому поисковому запросу для агента-калибровщика."""
+        qid = normalize_query_id(step_result.get("sourceId") or step_result.get("query_id"))
+        if not qid:
+            return
+        scanned = max(0, int(step_result.get("cleanCaptured") or step_result.get("cards_scanned") or 0))
+        unseen = max(0, int(step_result.get("unseenTotal") or step_result.get("unseen_found") or 0))
+        signals = max(0, int(step_result.get("signalHits") or step_result.get("signals_found") or 0))
+        stop_reason = str(step_result.get("stopReason") or step_result.get("stop_reason") or "")[:64]
+        now = now_sec if now_sec is not None else time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO query_runs (
+                    query_id, runs_count, cards_scanned, unseen_found, signals_found, last_stop_reason, updated_at
+                ) VALUES (?, 1, ?, ?, ?, ?, ?)
+                ON CONFLICT(query_id) DO UPDATE SET
+                    runs_count = query_runs.runs_count + 1,
+                    cards_scanned = query_runs.cards_scanned + excluded.cards_scanned,
+                    unseen_found = query_runs.unseen_found + excluded.unseen_found,
+                    signals_found = query_runs.signals_found + excluded.signals_found,
+                    last_stop_reason = excluded.last_stop_reason,
+                    updated_at = excluded.updated_at
+                """,
+                (qid, scanned, unseen, signals, stop_reason, now),
+            )
+
+    def record_user_feedback(self, original_urn: str, verdict: str) -> bool:
+        """Сохраняет явную оценку вакансии пользователем ('fit', 'not_fit' или '') для обучения калибровщика."""
+        if verdict not in {"fit", "not_fit", ""}:
+            raise ValueError(f"Недопустимая оценка вакансии: {verdict}")
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            if verdict == "not_fit":
+                cur = conn.execute(
+                    "UPDATE matches SET user_feedback = 'not_fit', lead_status = 'hidden', updated_at = ? WHERE original_urn = ?",
+                    (now, original_urn),
+                )
+            elif verdict == "fit":
+                cur = conn.execute(
+                    """
+                    UPDATE matches
+                    SET user_feedback = 'fit',
+                        lead_status = CASE WHEN lead_status = 'hidden' THEN 'new' ELSE lead_status END,
+                        updated_at = ?
+                    WHERE original_urn = ?
+                    """,
+                    (now, original_urn),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE matches SET user_feedback = '', updated_at = ? WHERE original_urn = ?",
+                    (now, original_urn),
+                )
+            return cur.rowcount > 0
+
+    def reapply_disqualification_rules(self, scoring_cfg: dict[str, Any]) -> int:
+        """После итерации калибровки скрывает из 'Новых' карточки, отсечённые новыми правилами профиля."""
+        now = time.time()
+        min_ru = int(scoring_cfg.get("min_fit_score_ru", scoring_cfg.get("min_fit_score", 55)))
+        min_en = int(scoring_cfg.get("min_fit_score_en", scoring_cfg.get("min_fit_score", 68)))
+        hidden_count = 0
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.original_urn, m.role_title, m.role_tier, m.fit_score, m.is_cis_author,
+                       m.language, m.user_feedback, p.text AS post_text
+                FROM matches m
+                JOIN posts p ON p.original_urn = m.original_urn
+                WHERE m.lead_status = 'new'
+                """
+            ).fetchall()
+            for r in rows:
+                if r["user_feedback"] == "fit":
+                    continue
+                is_ru = bool(r["is_cis_author"]) or r["language"] == "ru"
+                eff_min = min_ru if is_ru else min_en
+                disq = is_disqualified_match(
+                    role_title=r["role_title"],
+                    role_tier=r["role_tier"],
+                    post_text=r["post_text"] or "",
+                    scoring_cfg=scoring_cfg,
+                    is_ru_or_cis=is_ru,
+                )
+                if disq or int(r["fit_score"]) < eff_min or r["role_tier"] not in {"tier_1", "tier_2"}:
+                    conn.execute(
+                        "UPDATE matches SET lead_status = 'hidden', updated_at = ? WHERE original_urn = ?",
+                        (now, r["original_urn"]),
+                    )
+                    hidden_count += 1
+        return hidden_count
+
+    def get_query_yield_stats(self) -> dict[str, dict[str, Any]]:
+        """Агрегирует воронку по каждому source_id: прогоны, скролл, кандидаты, мэтчи и оценки пользователя."""
+        out: dict[str, dict[str, Any]] = {}
+
+        def _slot(qid: str) -> dict[str, Any]:
+            if qid not in out:
+                out[qid] = {
+                    "query_id": qid,
+                    "runs_count": 0,
+                    "cards_scanned": 0,
+                    "posts_ingested": 0,
+                    "signals_ingested": 0,
+                    "matches_total": 0,
+                    "approved_fit": 0,
+                    "rejected_not_fit": 0,
+                    "last_stop_reason": "",
+                }
+            return out[qid]
+
+        with self._lock, self._connect() as conn:
+            for r in conn.execute("SELECT * FROM query_runs"):
+                s = _slot(r["query_id"])
+                s["runs_count"] = int(r["runs_count"])
+                s["cards_scanned"] = int(r["cards_scanned"])
+                s["last_stop_reason"] = r["last_stop_reason"]
+
+            for r in conn.execute(
+                """
+                SELECT source_id, COUNT(*) AS posts_n, SUM(has_hiring_signal) AS sig_n
+                FROM posts
+                WHERE source_id != ''
+                GROUP BY source_id
+                """
+            ):
+                s = _slot(r["source_id"])
+                s["posts_ingested"] = int(r["posts_n"] or 0)
+                s["signals_ingested"] = int(r["sig_n"] or 0)
+
+            for r in conn.execute(
+                """
+                SELECT p.source_id,
+                       COUNT(*) AS matches_n,
+                       SUM(CASE WHEN m.user_feedback = 'fit' OR m.lead_status = 'contacted' THEN 1 ELSE 0 END) AS fit_n,
+                       SUM(CASE WHEN m.user_feedback = 'not_fit' THEN 1 ELSE 0 END) AS not_fit_n
+                FROM matches m
+                JOIN posts p ON p.original_urn = m.original_urn
+                WHERE p.source_id != ''
+                GROUP BY p.source_id
+                """
+            ):
+                s = _slot(r["source_id"])
+                s["matches_total"] = int(r["matches_n"] or 0)
+                s["approved_fit"] = int(r["fit_n"] or 0)
+                s["rejected_not_fit"] = int(r["not_fit_n"] or 0)
+
+        return out

@@ -42,6 +42,11 @@ DASHBOARD_CLIENT_JS = """
   const settingsDialog = document.getElementById('settings-dialog');
   const closeSettingsBtn = document.getElementById('close-settings-btn');
   const saveSettingsBtn = document.getElementById('save-settings-btn');
+  const openCalibrateBtn = document.getElementById('open-calibrate-btn');
+  const calibrateDialog = document.getElementById('calibrate-dialog');
+  const closeCalibrateBtn = document.getElementById('close-calibrate-btn');
+  const runCalibrateBtn = document.getElementById('run-calibrate-btn');
+  const armCalSweepBtn = document.getElementById('arm-cal-sweep-btn');
 
   const AUTHOR_LABELS = {
     founder: 'Founder / C-Level',
@@ -175,18 +180,23 @@ DASHBOARD_CLIENT_JS = """
     }
   }
 
-  async function trainNotMyRole(urn, roleTitle) {
+  async function sendLeadFeedback(urn, verdict, roleTitle = '', refreshModal = false) {
     if (!isLiveServer) return;
     const resp = await fetch('/api/leads/feedback', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ original_urn: urn, role_title: roleTitle })
+      body: JSON.stringify({ original_urn: urn, verdict, role_title: roleTitle })
     });
     if (resp.ok) {
-      const item = allMatches.find((m) => m.original_urn === urn);
-      if (item) item.lead_status = 'hidden';
       await reloadFromServer();
+      if (refreshModal) {
+        await loadCalibrationReport();
+      }
     }
+  }
+
+  async function trainNotMyRole(urn, roleTitle) {
+    await sendLeadFeedback(urn, 'not_fit', roleTitle, false);
   }
 
   function isAuthorFeedFallbackUrl(url) {
@@ -329,6 +339,13 @@ DASHBOARD_CLIENT_JS = """
         statusGroup.appendChild(markContacted);
       }
       if (item.lead_status !== 'hidden') {
+        const fitLabel = item.user_feedback === 'fit' ? '👍 Подходит ✓' : '👍 Подходит';
+        const goodRoleBtn = el('button', item.user_feedback === 'fit' ? 'action-btn primary' : 'action-btn', fitLabel);
+        goodRoleBtn.type = 'button';
+        goodRoleBtn.title = 'Отметить как целевую вакансию для обучения агента калибровки';
+        goodRoleBtn.addEventListener('click', () => sendLeadFeedback(item.original_urn, 'fit', item.role_title));
+        statusGroup.appendChild(goodRoleBtn);
+
         const notMyRoleBtn = el('button', 'action-btn', '🚫 Не моя роль');
         notMyRoleBtn.type = 'button';
         notMyRoleBtn.title = 'Скрыть и запомнить роль как нерелевантную для будущих обходов';
@@ -542,17 +559,153 @@ DASHBOARD_CLIENT_JS = """
   focusSelect?.addEventListener('change', () => { focusFilter = focusSelect.value; renderList(); });
   searchInput?.addEventListener('input', () => { searchQuery = searchInput.value; renderList(); });
 
+  async function loadCalibrationReport() {
+    if (!isLiveServer || !calibrateDialog) return;
+    const resp = await fetch('/api/calibration');
+    if (!resp.ok) return;
+    const rep = await resp.json();
+
+    const metaEl = document.getElementById('cal-meta');
+    if (metaEl) {
+      metaEl.textContent = `Итерация: ${rep.iteration || 0} • Одобрено (👍 / Отписал): ${rep.approved_count || 0} • Отклонено (🚫): ${rep.rejected_count || 0}`;
+    }
+    if (armCalSweepBtn) {
+      armCalSweepBtn.textContent = stats.calibration_armed
+        ? '✅ Калибровочный обход включён (запусти из иконки Chrome)'
+        : '📡 Включить глубокий обход для Chrome';
+    }
+
+    const reviewBox = document.getElementById('cal-review-box');
+    if (reviewBox) {
+      reviewBox.replaceChildren();
+      const queue = rep.review_queue || [];
+      if (queue.length === 0) {
+        reviewBox.appendChild(el('div', null, 'Все текущие карточки уже размечены — можно запускать оптимизацию или новый обход.'));
+      } else {
+        for (const item of queue.slice(0, 12)) {
+          const row = el('div', 'cal-review-item');
+          const info = el('div');
+          info.appendChild(el('strong', null, `${item.role_title} — ${item.company}`));
+          info.appendChild(el('div', null, `${item.author_name || 'Автор'} • ${item.location_label || ''} • fit ${item.fit_score}`));
+          if (item.post_url) {
+            const link = el('a', null, 'Открыть пост ↗');
+            link.href = item.post_url;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            info.appendChild(link);
+          }
+          const btns = el('div', 'btn-group');
+          const okB = el('button', 'action-btn', '👍 Подходит');
+          okB.type = 'button';
+          okB.addEventListener('click', () => sendLeadFeedback(item.original_urn, 'fit', item.role_title, true));
+          const noB = el('button', 'action-btn', '🚫 Не то');
+          noB.type = 'button';
+          noB.addEventListener('click', () => sendLeadFeedback(item.original_urn, 'not_fit', item.role_title, true));
+          btns.appendChild(okB);
+          btns.appendChild(noB);
+          row.appendChild(info);
+          row.appendChild(btns);
+          reviewBox.appendChild(row);
+        }
+      }
+    }
+
+    const qBox = document.getElementById('cal-queries-box');
+    if (qBox) {
+      qBox.replaceChildren();
+      const tbl = el('table', 'cal-table');
+      const thead = el('thead');
+      const hr = el('tr');
+      for (const col of ['Запрос', 'Скролл', 'Мэтчи', '👍 / 🚫']) {
+        hr.appendChild(el('th', null, col));
+      }
+      thead.appendChild(hr);
+      tbl.appendChild(thead);
+      const tbody = el('tbody');
+      for (const q of rep.queries || []) {
+        const tr = el('tr');
+        tr.appendChild(el('td', null, q.query));
+        tr.appendChild(el('td', null, `${q.cards_scanned} (${q.runs_count} прог.)`));
+        tr.appendChild(el('td', null, String(q.matches_total)));
+        tr.appendChild(el('td', null, `${q.approved_fit} / ${q.rejected_not_fit}`));
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      qBox.appendChild(tbl);
+    }
+  }
+
+  async function openCalibrateModal() {
+    if (!isLiveServer || !calibrateDialog) return;
+    const diagEl = document.getElementById('cal-diagnosis');
+    if (diagEl) diagEl.style.display = 'none';
+    await loadCalibrationReport();
+    calibrateDialog.showModal();
+  }
+
+  async function armCalibrationSweep() {
+    if (!isLiveServer) return;
+    const resp = await fetch('/api/calibration/arm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ armed: true })
+    });
+    if (resp.ok) {
+      await reloadFromServer();
+      await loadCalibrationReport();
+    }
+  }
+
+  async function runCalibrationFromModal() {
+    if (!isLiveServer || !runCalibrateBtn) return;
+    const diagEl = document.getElementById('cal-diagnosis');
+    const notes = document.getElementById('cal-notes')?.value || '';
+    runCalibrateBtn.disabled = true;
+    const prevText = runCalibrateBtn.textContent;
+    runCalibrateBtn.textContent = '🧠 Идёт анализ и мутация запросов (до 1–2 мин)…';
+    try {
+      const resp = await fetch('/api/calibration/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ notes })
+      });
+      const data = await resp.json();
+      if (diagEl) {
+        diagEl.style.display = 'block';
+        if (!resp.ok) {
+          diagEl.textContent = `Ошибка калибровки: ${data.error || resp.status}`;
+        } else {
+          const s = data.summary || {};
+          const added = (s.added_queries || []).length;
+          const removed = (s.removed_queries || []).length;
+          const cleaned = data.saved?.hidden_stale_or_rejected || 0;
+          diagEl.textContent = `Итерация #${s.iteration} завершена (${s.converged ? 'выдача стабилизировалась' : 'рекомендуется ещё прогон'}).\n${s.diagnosis_summary || ''}\nОбновлено запросов: +${added} новых / -${removed} слабых (всего ${s.queries_total}). Отфильтровано старых карточек: ${cleaned}.`;
+        }
+      }
+      await reloadFromServer();
+      await loadCalibrationReport();
+    } finally {
+      runCalibrateBtn.disabled = false;
+      runCalibrateBtn.textContent = prevText;
+    }
+  }
+
   if (!isLiveServer) {
     if (refreshBtn) refreshBtn.style.display = 'none';
     if (openSettingsBtn) openSettingsBtn.style.display = 'none';
+    if (openCalibrateBtn) openCalibrateBtn.style.display = 'none';
   } else {
     refreshBtn?.addEventListener('click', () => reloadFromServer());
     openSettingsBtn?.addEventListener('click', () => openSettingsModal());
     closeSettingsBtn?.addEventListener('click', () => settingsDialog?.close());
     saveSettingsBtn?.addEventListener('click', () => saveSettingsFromModal());
+    openCalibrateBtn?.addEventListener('click', () => openCalibrateModal());
+    closeCalibrateBtn?.addEventListener('click', () => calibrateDialog?.close());
+    armCalSweepBtn?.addEventListener('click', () => armCalibrationSweep());
+    runCalibrateBtn?.addEventListener('click', () => runCalibrationFromModal());
 
     setInterval(() => {
-      if (!settingsDialog?.open) {
+      if (!settingsDialog?.open && !calibrateDialog?.open) {
         reloadFromServer().catch(() => {});
       }
     }, 4000);

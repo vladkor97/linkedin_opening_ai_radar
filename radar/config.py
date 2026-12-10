@@ -222,13 +222,19 @@ def build_content_search_url(
     return url
 
 
-def build_sweep_plan(cfg: dict[str, Any], include_weekly_backfill: bool = False) -> list[dict[str, Any]]:
+def build_sweep_plan(
+    cfg: dict[str, Any],
+    include_weekly_backfill: bool = False,
+    calibration_mode: bool = False,
+) -> list[dict[str, Any]]:
     """
     Собирает очередь обхода на базе ручных замеров LinkedIn:
     - RU/СНГ запросы идут с sortBy=["date_posted"] БЕЗ фильтра datePosted (noDate) и с окном свежести max_age_hours_ru (35 дней),
       потому что executive-поиски в RU-сегменте живут 3–6 недель;
     - watch_sources: ленты русскоязычных агрегаторов вакансий и рекрутеров (дайджесты не всегда ловятся поиском);
-    - EN-запросы идут с жёстким окном past-week (168ч) и малой квотой карточек, чтобы не топить русскую выдачу.
+    - EN-запросы идут с жёстким окном past-week (168ч) и малой квотой карточек, чтобы не топить русскую выдачу;
+    - calibration_mode=True пропускает шумную алгоритмическую ленту и углубляет скролл каждого поискового запроса
+      для замера реальной конверсии запросов перед итерацией агента-калибровщика.
     """
     sweep_cfg = cfg["sweep"]
     top_cfg = sweep_cfg["feed_top"]
@@ -257,27 +263,30 @@ def build_sweep_plan(cfg: dict[str, Any], include_weekly_backfill: bool = False)
             "id": "feed_network",
             "source": "feed_network",
             "url": "https://www.linkedin.com/feed/network/",
-            "target_unseen": net_cfg["target_unseen"],
-            "target_signals": net_cfg["target_signals"],
-            "max_seen_streak": net_cfg.get("max_seen_streak", 20),
-            "hard_cap_clean": net_cfg["hard_cap_clean"],
+            "target_unseen": 40 if calibration_mode else net_cfg["target_unseen"],
+            "target_signals": 15 if calibration_mode else net_cfg["target_signals"],
+            "max_seen_streak": 25 if calibration_mode else net_cfg.get("max_seen_streak", 20),
+            "hard_cap_clean": 75 if calibration_mode else net_cfg["hard_cap_clean"],
             "max_age_hours": max_age_ru,
             "chronological": True,
             "role_keywords": role_keywords,
         },
-        {
-            "id": "feed_top",
-            "source": "feed_top",
-            "url": "https://www.linkedin.com/feed/foryou/",
-            "target_unseen": top_cfg["target_unseen"],
-            "target_signals": top_cfg["target_signals"],
-            "max_seen_streak": 999,
-            "hard_cap_clean": top_cfg["hard_cap_clean"],
-            "max_age_hours": max_age_ru,
-            "chronological": False,
-            "role_keywords": role_keywords,
-        },
     ]
+    if not calibration_mode:
+        plan.append(
+            {
+                "id": "feed_top",
+                "source": "feed_top",
+                "url": "https://www.linkedin.com/feed/foryou/",
+                "target_unseen": top_cfg["target_unseen"],
+                "target_signals": top_cfg["target_signals"],
+                "max_seen_streak": 999,
+                "hard_cap_clean": top_cfg["hard_cap_clean"],
+                "max_age_hours": max_age_ru,
+                "chronological": False,
+                "role_keywords": role_keywords,
+            }
+        )
 
     for item in sweep_cfg["search_queries"]:
         qid = str(item["id"])
@@ -297,12 +306,17 @@ def build_sweep_plan(cfg: dict[str, Any], include_weekly_backfill: bool = False)
 
         limits = en_defaults if is_en_query else search_defaults
         step_max_age = max_age_en if is_en_query else max_age_ru
-        target_unseen = int(item.get("target_unseen") or limits["target_unseen"])
-        hard_cap = int(item.get("hard_cap_clean") or limits["hard_cap_clean"])
-        max_streak = int(
-            item.get("max_seen_streak")
-            or (35 if base_sort == "relevance" else limits["max_seen_streak"])
-        )
+        if calibration_mode:
+            target_unseen = 20 if is_en_query else 35
+            hard_cap = 26 if is_en_query else 46
+            max_streak = 18 if is_en_query else 30
+        else:
+            target_unseen = int(item.get("target_unseen") or limits["target_unseen"])
+            hard_cap = int(item.get("hard_cap_clean") or limits["hard_cap_clean"])
+            max_streak = int(
+                item.get("max_seen_streak")
+                or (35 if base_sort == "relevance" else limits["max_seen_streak"])
+            )
 
         source_tag = "network_search" if is_network_query else ("cis_search" if qid.startswith(("ru_", "cis_")) else "content_search")
         plan.append(

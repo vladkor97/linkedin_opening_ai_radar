@@ -1,7 +1,7 @@
 // Фоновый Service Worker (Manifest V3): планирование с джиттером, управление неактивной вкладкой и связь с демоном
 import { RADAR_CONFIG } from './config.generated.js';
 
-const EXTENSION_VERSION = '1.5.0';
+const EXTENSION_VERSION = '1.6.0';
 const SWEEP_ALARM = 'radar-scheduled-sweep';
 const STEP_WATCHDOG_ALARM = 'radar-step-watchdog';
 
@@ -120,7 +120,7 @@ async function advanceSweepStep() {
   }
 }
 
-async function startBackgroundSweep(forceManual = false) {
+async function startBackgroundSweep(forceManual = false, calibrationMode = false) {
   if (!forceManual && !isWithinActiveHours()) {
     return { started: false, reason: 'outside_active_hours' };
   }
@@ -132,7 +132,8 @@ async function startBackgroundSweep(forceManual = false) {
 
   let planData;
   try {
-    planData = await apiRequest('/api/sweep-plan', 'GET');
+    const planPath = calibrationMode ? '/api/sweep-plan?mode=calibration' : '/api/sweep-plan';
+    planData = await apiRequest(planPath, 'GET');
   } catch {
     await chrome.storage.local.set({ lastSweepReason: 'daemon_offline' });
     return { started: false, reason: 'daemon_offline' };
@@ -319,7 +320,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (message?.type === 'TRIGGER_MANUAL_SWEEP') {
-      const out = await startBackgroundSweep(true);
+      const out = await startBackgroundSweep(true, false);
+      sendResponse(out);
+      return;
+    }
+
+    if (message?.type === 'TRIGGER_CALIBRATION_SWEEP') {
+      const out = await startBackgroundSweep(true, true);
       sendResponse(out);
       return;
     }

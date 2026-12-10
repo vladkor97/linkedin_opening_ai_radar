@@ -13,9 +13,15 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from radar.agy_client import AgyRunner, process_pending_batch
+from radar.calibration import (
+    apply_calibration_patch,
+    build_calibration_report,
+    run_calibration_agent,
+    save_calibrated_config,
+)
 from radar.config import (
     DATA_DIR,
     build_sweep_plan,
@@ -31,7 +37,7 @@ from radar.storage import RadarStorage
 logger = logging.getLogger("radar.server")
 
 SESSION_COOKIE_NAME = "radar_ui_session"
-EXPECTED_EXTENSION_VERSION = "1.5.0"
+EXPECTED_EXTENSION_VERSION = "1.6.0"
 
 
 class RadarDaemonContext:
@@ -130,6 +136,7 @@ class RadarDaemonContext:
         # Подписи бейджей фокуса и флаг онбординга берутся из профиля пользователя, а не из кода
         profile_ui = {
             "onboarded": bool(prof.get("onboarded", False)),
+            "calibration_iteration": int(prof.get("calibration_iteration", 0)),
             "focus_labels": {
                 "primary": str(labels.get("primary") or "🎯 Точно в профиль"),
                 "hybrid": str(labels.get("hybrid") or "🔧 Частично в профиль"),
@@ -148,6 +155,45 @@ class RadarDaemonContext:
             stats=stats,
             profile_title=self.profile_title,
         )
+
+    def run_calibration_iteration(
+        self,
+        user_notes: str = "",
+        raw_patch: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Проводит одну итерацию калибровки запросов и фильтров (через agy или готовый патч) и применяет её."""
+        report_before = build_calibration_report(self.storage, self.cfg)
+        cal_runner = AgyRunner(
+            {
+                **self.cfg["agy"],
+                "timeout_seconds": max(180, int(self.cfg["agy"].get("timeout_seconds", 105))),
+            }
+        )
+        patch_obj = (
+            raw_patch
+            if isinstance(raw_patch, dict)
+            else run_calibration_agent(
+                cfg=self.cfg,
+                resumes=self.resumes,
+                report=report_before,
+                runner=cal_runner,
+                user_notes=user_notes,
+            )
+        )
+        updated_cfg, summary = apply_calibration_patch(self.cfg, patch_obj)
+        saved_meta = save_calibrated_config(
+            new_cfg=updated_cfg,
+            project_root=self.project_root,
+            storage=self.storage,
+            config_path=self.config_path,
+        )
+        self.cfg = load_config(self.config_path)
+        self.export_digest_snapshot()
+        return {
+            "summary": summary,
+            "saved": saved_meta,
+            "report": build_calibration_report(self.storage, self.cfg),
+        }
 
     def trigger_background_analysis(self) -> bool:
         if self._analysis_lock.locked():
@@ -384,6 +430,10 @@ def create_request_handler(ctx: RadarDaemonContext) -> type[BaseHTTPRequestHandl
                 self._send_json(HTTPStatus.OK, ctx.get_settings_payload())
                 return
 
+            if route == "/api/calibration":
+                self._send_json(HTTPStatus.OK, build_calibration_report(ctx.storage, ctx.cfg))
+                return
+
             if route == "/api/sweep-plan":
                 in_cooldown, remaining = ctx.storage.is_in_cooldown()
                 if in_cooldown:
@@ -393,8 +443,13 @@ def create_request_handler(ctx: RadarDaemonContext) -> type[BaseHTTPRequestHandl
                     )
                     return
 
-                weekly = ctx.storage.should_run_weekly_backfill()
-                plan = build_sweep_plan(ctx.cfg, include_weekly_backfill=weekly)
+                query_params = parse_qs(parsed.query)
+                explicit_cal = (query_params.get("mode") or [""])[0] == "calibration"
+                armed_cal = ctx.storage.consume_calibration_sweep_armed()
+                cal_mode = explicit_cal or armed_cal
+
+                weekly = False if cal_mode else ctx.storage.should_run_weekly_backfill()
+                plan = build_sweep_plan(ctx.cfg, include_weekly_backfill=weekly, calibration_mode=cal_mode)
                 for step in plan:
                     ctx.storage.reset_source_streak(step["id"])
                 self._send_json(
@@ -402,6 +457,7 @@ def create_request_handler(ctx: RadarDaemonContext) -> type[BaseHTTPRequestHandl
                     {
                         "inCooldown": False,
                         "weeklyBackfill": weekly,
+                        "calibrationMode": cal_mode,
                         "expectedExtensionVersion": EXPECTED_EXTENSION_VERSION,
                         "plan": plan,
                     },
@@ -457,8 +513,9 @@ def create_request_handler(ctx: RadarDaemonContext) -> type[BaseHTTPRequestHandl
 
             if route == "/api/telemetry":
                 step_res = body.get("lastStepResult")
-                if step_res:
+                if isinstance(step_res, dict):
                     logger.info("Диагностика шага обхода: %s", json.dumps(step_res, ensure_ascii=False))
+                    ctx.storage.record_step_telemetry(step_res)
                 ctx.update_telemetry(
                     {
                         "seen_extension_version": body.get("extensionVersion") or "legacy",
@@ -516,18 +573,45 @@ def create_request_handler(ctx: RadarDaemonContext) -> type[BaseHTTPRequestHandl
                 return
 
             if route == "/api/leads/feedback":
-                if not self._has_valid_ui_session():
-                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Обучение доступно только из UI"})
+                if not self._authorize_api():
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Обучение недоступно"})
                     return
                 urn = str(body.get("original_urn") or "").strip()
+                verdict = str(body.get("verdict") or "not_fit").strip()
                 neg_role = str(body.get("role_title") or "").strip()
+                learn_role = bool(body.get("learn_role", True))
                 if urn:
-                    ctx.storage.update_lead_status(urn, "hidden")
-                if neg_role:
+                    try:
+                        ctx.storage.record_user_feedback(urn, verdict)
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+                if verdict == "not_fit" and neg_role and learn_role:
                     ctx.update_settings({"append_negative_role": neg_role})
                 else:
                     ctx.export_digest_snapshot()
-                self._send_json(HTTPStatus.OK, {"ok": True, "learnedRole": neg_role})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "verdict": verdict, "learnedRole": neg_role if verdict == "not_fit" else ""},
+                )
+                return
+
+            if route == "/api/calibration/arm":
+                armed = bool(body.get("armed", True))
+                ctx.storage.set_calibration_sweep_armed(armed)
+                self._send_json(HTTPStatus.OK, {"ok": True, "calibrationArmed": armed})
+                return
+
+            if route == "/api/calibration/run":
+                notes = str(body.get("notes") or "")
+                raw_patch = body.get("patch") if isinstance(body.get("patch"), dict) else None
+                try:
+                    result = ctx.run_calibration_iteration(user_notes=notes, raw_patch=raw_patch)
+                except Exception as exc:
+                    logger.exception("Ошибка итерации калибровки: %s", exc)
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)[:320]})
+                    return
+                self._send_json(HTTPStatus.OK, result)
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Маршрут не найден"})

@@ -93,6 +93,7 @@ def render_dashboard_html(
     <div class="topbar">
       <div class="topbar-left">
         <h1 id="radar-title">{safe_title}</h1>
+        <button id="open-calibrate-btn" type="button" class="action-btn">🎯 Калибровка поиска</button>
         <button id="open-settings-btn" type="button" class="action-btn">⚙️ Настроить под себя</button>
       </div>
       <div id="stats-bar" class="stats-bar"></div>
@@ -204,6 +205,40 @@ def render_dashboard_html(
     <div class="modal-footer">
       <button id="close-settings-btn" type="button" class="action-btn">Отмена</button>
       <button id="save-settings-btn" type="button" class="action-btn primary">Сохранить профиль</button>
+    </div>
+  </dialog>
+
+  <dialog id="calibrate-dialog" class="settings-modal">
+    <h2 style="margin:0;font-size:1.2rem;">🎯 Итеративная калибровка поиска</h2>
+    <p id="cal-meta" style="margin:6px 0 0;font-size:0.85rem;opacity:0.85;"></p>
+
+    <div class="cal-section">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <strong style="font-size:0.88rem;">Шаг 1. Сбор выборки по всем запросам</strong>
+        <button id="arm-cal-sweep-btn" type="button" class="action-btn">📡 Включить глубокий обход для Chrome</button>
+      </div>
+    </div>
+
+    <div class="cal-section">
+      <strong style="font-size:0.88rem;">Шаг 2. Разметь 10–15 вакансий (👍 подходит / 🚫 не моя роль)</strong>
+      <div id="cal-review-box"></div>
+    </div>
+
+    <div class="cal-section">
+      <strong style="font-size:0.88rem;">Конверсия текущих запросов LinkedIn</strong>
+      <div id="cal-queries-box" style="overflow-x:auto;"></div>
+    </div>
+
+    <div class="form-field" style="margin-top:14px;">
+      <label for="cal-notes">Шаг 3. Что скорректировать на этой итерации (необязательно)</label>
+      <input id="cal-notes" type="text" placeholder="Например: больше стартапов, не показывать банки и консалтинг">
+    </div>
+
+    <div id="cal-diagnosis" class="cal-diagnosis" style="display:none;margin-top:12px;"></div>
+
+    <div class="modal-footer">
+      <button id="close-calibrate-btn" type="button" class="action-btn">Закрыть</button>
+      <button id="run-calibrate-btn" type="button" class="action-btn primary">🧠 Оптимизировать запросы и фильтры (agy)</button>
     </div>
   </dialog>
 

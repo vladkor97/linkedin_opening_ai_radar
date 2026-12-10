@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LinkedIn Job Radar",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Фоновый сборщик прямых вакансий из ленты и поиска LinkedIn под локальный анализ через Google Antigravity.",
   "permissions": [
     "alarms",

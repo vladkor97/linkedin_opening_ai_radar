@@ -95,7 +95,8 @@ def test_extension_token_and_ui_cookie_flows_work(live_daemon) -> None:
         assert resp.headers.get("Access-Control-Allow-Origin") == "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
         plan_data = json.loads(resp.read().decode("utf-8"))
         assert plan_data["weeklyBackfill"] is True
-        assert plan_data["expectedExtensionVersion"] == "1.5.0"
+        assert plan_data["calibrationMode"] is False
+        assert plan_data["expectedExtensionVersion"] == "1.6.0"
         assert plan_data["plan"][0]["url"] == "https://www.linkedin.com/feed/network/"
         assert len(plan_data["plan"]) >= 2 + len(ctx.cfg["sweep"]["search_queries"])
 
@@ -244,7 +245,7 @@ def test_manifest_v3_and_generated_icon_dimensions(tmp_path: Path) -> None:
     manifest_path = PROJECT_ROOT / "extension" / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 3
-    assert manifest["version"] == "1.5.0"
+    assert manifest["version"] == "1.6.0"
     assert "action" in manifest
 
     icons_dir = tmp_path / "icons"
